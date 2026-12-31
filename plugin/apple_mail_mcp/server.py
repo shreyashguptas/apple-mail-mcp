@@ -1,7 +1,7 @@
 """FastMCP server instance and user preferences."""
 
 import os
-from fastmcp import FastMCP
+from apple_mail_mcp.fork_guard import GuardedMCP as FastMCP  # fork: read and draft only
 
 # Initialize FastMCP server
 mcp = FastMCP("Apple Mail MCP")
