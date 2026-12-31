@@ -12,7 +12,7 @@
   "keywords": ["email", "apple-mail", "macos", "mcp", "productivity"],
   "mcpServers": {
     "apple-mail": {
-      "command": "uvx",
+      "command": "${CLAUDE_PLUGIN_ROOT}/fork/start.sh",
       "args": ["mcp-apple-mail==3.4.0"]
     }
   }
