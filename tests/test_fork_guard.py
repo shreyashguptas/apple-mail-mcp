@@ -4,8 +4,8 @@ They run the real server as its own process, with stand-ins for the two macOS
 programs it uses (osascript and open). No Mail app is needed or touched.
 """
 
-import ast
 import asyncio
+import importlib.util
 import inspect
 import json
 import os
@@ -27,6 +27,9 @@ from apple_mail_mcp.fork_guard import (
 )
 
 PLUGIN = Path(__file__).parent.parent / "plugin"
+_spec = importlib.util.spec_from_file_location("fork_update", PLUGIN.parent / "fork" / "update.py")
+update = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(update)
 
 # Records every script it is given, then answers like a Mac with one account.
 FAKE_OSASCRIPT = f"""#!{sys.executable}
@@ -413,38 +416,53 @@ class ServerClassTests(unittest.TestCase):
 class SourceTests(unittest.TestCase):
     """Ways out of the process that the script guard cannot see."""
 
-    NEVER_IMPORT = {
-        "socket", "ssl", "smtplib", "imaplib", "poplib", "http", "requests", "httpx", "aiohttp",
-        "ctypes", "importlib", "runpy", "pty", "multiprocessing", "webbrowser", "objc",
-        "ScriptingBridge", "_posixsubprocess", "Foundation", "AppKit", "appscript", "asyncio",
-    }
-    KNOWN_OUTSIDE = {"fastmcp", "mcp", "mcp_ui_server", "apple_mail_mcp", "ui"}
-
     def test_upstream_code_has_no_other_way_out(self):
         found = []
         for path in PLUGIN.rglob("*.py"):
-            if path.name == "fork_guard.py" or "venv" in path.parts:
-                continue
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                names = []
-                if isinstance(node, ast.Import):
-                    names = [a.name for a in node.names]
-                elif isinstance(node, ast.ImportFrom) and node.level == 0:
-                    names = [f"{node.module}.{a.name}" for a in node.names]
-                for name in names:
-                    top = name.split(".")[0]
-                    # "from subprocess import Popen" would keep the unguarded one.
-                    if top in self.NEVER_IMPORT or name.startswith(("urllib.request", "subprocess.")):
-                        found.append(f"{path.name}: imports {name}")
-                    elif top not in self.KNOWN_OUTSIDE and top not in sys.stdlib_module_names:
-                        found.append(f"{path.name}: imports a new package, {top}")
-                if isinstance(node, ast.Call):
-                    call = ast.unparse(node.func)
-                    if call in {"eval", "exec", "compile", "__import__"} or call.startswith(
-                        ("os.system", "os.popen", "os.exec", "os.spawn", "os.posix_spawn", "os.fork")
-                    ):
-                        found.append(f"{path.name}: calls {call}")
+            if path.name != "fork_guard.py" and "venv" not in path.parts:
+                found += update.ways_out(path.read_bytes(), path.name)
         self.assertEqual(found, [])
+
+    def test_ways_out_are_noticed(self):
+        for code in (
+            "import socket", "import os, http.client", "import urllib.request", "import urllib.parse",
+            "from urllib import request", "from urllib.request import urlopen", "import ftplib", "import xmlrpc.client",
+            "import logging.handlers", "import asyncio", "import requests", "import ctypes", "import importlib",
+            "import builtins", "import pickle", "import base64", "from fastmcp import Client", "import fastmcp",
+            "from email.utils import socket", "import email.utils\nemail.utils.socket.socket()",
+            "from apple_mail_mcp.fork_guard import _real_popen", "import apple_mail_mcp.fork_guard",
+            "from .fork_guard import check_script", "from . import fork_guard", "from typing import *",
+            "from subprocess import Popen", "from os import system", "import os\nos.system('x')",
+            "import os\nos.popen('x')", "import os\nos.execv('x', [])", "import os\nos.posix_spawn('x', [], {})",
+            "import os as o\nq = o\nq.system('x')", "import subprocess\nsubprocess._fork_exec()",
+            "import subprocess\nsubprocess.run(['curl', 'x'])",
+            "import subprocess\nsubprocess.run('x', shell=True)", "_popen_factory(['curl', 'x'])",
+            "import subprocess as s\ns.run(['curl', 'x'])",
+            "import sys\nsys.modules['socket']", "__import__('socket')", "eval('1')", "exec('1')", "compile('1', '', 'exec')",
+            "import os\ngetattr(os, 'sys' + 'tem')('x')", "().__class__.__base__.__subclasses__()",
+            "__builtins__['eval']", "def f(x: '__import__(\"socket\")'): pass",
+            "import os\nmatch os:\n    case object(system=x): x('y')",
+        ):
+            with self.subTest(code):
+                self.assertTrue(update.ways_out(code, "it"))
+
+    def test_the_running_server_cannot_open_a_connection(self):
+        code = (
+            "import socket\n"
+            "from apple_mail_mcp.fork_guard import GuardRefused, block_network\n"
+            "socket.socketpair()[0].close()\n"
+            "block_network()\n"
+            "socket.socketpair()[0].close()\n"  # what the server's own event loop needs
+            "s = socket.socket()\n"
+            "for go in (lambda: s.connect(('127.0.0.1', 9)), lambda: s.connect_ex(('127.0.0.1', 9)),\n"
+            "           lambda: socket.getaddrinfo('localhost', 80), lambda: s.bind(('127.0.0.1', 0)),\n"
+            "           lambda: socket.socket(type=socket.SOCK_DGRAM).sendto(b'x', ('127.0.0.1', 9))):\n"
+            "    try:\n        go()\n    except GuardRefused:\n        continue\n"
+            "    raise SystemExit('a connection got through')\n"
+        )
+        done = subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": os.pathsep.join(
+            [str(PLUGIN), *sys.path])}, capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
 
     def test_server_uses_the_guard(self):
         self.assertIsInstance(mcp, GuardedMCP)

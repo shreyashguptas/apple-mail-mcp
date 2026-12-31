@@ -13,11 +13,13 @@ There is no setting that turns the rest back on.
 
 `plugin/apple_mail_mcp/fork_guard.py` does it in three layers, and each holds without the others:
 
-1. **Tools.** Only the tools on its list exist. Anything new or renamed upstream stays off until it is added.
+1. **Tools.** Only the tools on its list exist. Anything new upstream stays off until someone adds it.
 2. **Choices.** The drafting tools have no "send" or "delete" choice.
 3. **Scripts.** Every script is read just before macOS runs it, and refused if it would change mail.
 
-Upstream's code is unchanged except for one line in `server.py` and one in `plugin.json`, so updates merge easily. [`fork/WEEKLY.md`](../fork/WEEKLY.md) is the weekly update.
+While it runs, the server also can't open an internet connection, so what it reads goes only to Claude.
+
+Upstream's code is unchanged except for one line in `server.py` and one in `plugin.json`, so updates merge easily. They come in every weekend, and merge by themselves only when every check passes: [`fork/WEEKLY.md`](../fork/WEEKLY.md).
 
 ## Start it from this folder
 

@@ -1,0 +1,37 @@
+name: Fork
+
+# This fork's own gate. It checks each pull request on a separate copy, with the
+# exact libraries the fork runs with, before anything reaches main.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Safe to merge
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install the fork's exact libraries, and pytest
+        run: |
+          python -m pip install --require-hashes --only-binary :all: -r plugin/fork/requirements.lock
+          python -m pip install pytest
+
+      - name: Get upstream, to see what this pull request brings in
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git fetch --no-tags https://github.com/patrickfreyer/apple-mail-mcp +refs/heads/main:refs/remotes/upstream/main
+
+      - name: Check it and run every test
+        run: python fork/update.py --check
