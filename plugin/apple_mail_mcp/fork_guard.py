@@ -14,6 +14,9 @@ Three layers, each of which holds without the others:
    that sends, deletes, moves, marks, or makes a mailbox is refused, even if
    layers 1 and 2 let the call through.
 
+While the server runs, it also can't open a network connection: it talks to
+Claude over stdin and stdout, and needs nothing else.
+
 No flag, environment variable or tool call turns any of this off.
 """
 
@@ -244,6 +247,7 @@ class GuardedMCP(FastMCP):
 
     async def run_async(self, *args, **kwargs):
         install_script_guard()
+        block_network()
         await super().run_async(*args, **kwargs)
 
     def tool(self, name_or_fn=None, **kwargs):
@@ -466,3 +470,16 @@ def install_script_guard() -> None:
     sending functions directly, against stand-ins.
     """
     subprocess.Popen = _GuardedPopen
+
+
+def _no_network(event: str, args) -> None:
+    if event.startswith("socket.") and event != "socket.__new__":
+        raise GuardRefused("Refused by this fork (read and draft only): opens a network connection.")
+
+
+def block_network() -> None:
+    """Refuse every connection and name lookup in this process, for good.
+
+    Python has no way to take an audit hook out again.
+    """
+    sys.addaudithook(_no_network)

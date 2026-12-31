@@ -37,8 +37,35 @@ GUARD_LINE = "from apple_mail_mcp.fork_guard import GuardedMCP as FastMCP"
 OURS = (".github/", ".claude/", ".claude-plugin/", ".mcp.json", "CLAUDE.md", "AGENTS.md", "conftest.py")
 # In plugin/ it is the other way round: only these come from upstream. The rest
 # stays ours, and so do the skill files, because Claude follows what they say.
-PLUGIN_TAKEN = ("plugin/apple_mail_mcp/", "plugin/apple_mail_mcp.py", "plugin/ui/",
-                "plugin/README.md", "plugin/LICENSE", PLUGIN_JSON)
+PLUGIN_TAKEN = ("plugin/README.md", "plugin/LICENSE", PLUGIN_JSON)
+PLUGIN_CODE = ("plugin/apple_mail_mcp/", "plugin/apple_mail_mcp.py", "plugin/ui/")  # only the .py files
+
+# What upstream's code may import: what it uses today, and a few modules that only
+# compute. Anything else could reach the network or hide code, so it is refused
+# until someone adds it here. An update can't: fork/ is never taken from upstream.
+MAY_IMPORT = {
+    "__future__", "abc", "argparse", "atexit", "bisect", "collections", "collections.abc", "contextlib", "copy",
+    "dataclasses", "datetime", "email", "email.header", "email.message", "email.policy", "email.utils", "enum",
+    "fcntl", "functools", "hashlib", "html", "itertools", "json", "math", "mcp.types", "os", "os.path", "pathlib",
+    "re", "shutil", "signal", "string", "subprocess", "sys", "tempfile", "textwrap", "threading", "time", "typing",
+    "ui", "ui.dashboard", "unicodedata", "urllib.parse", "uuid",
+}
+MAY_IMPORT_ONLY = {  # from these, only these names
+    "fastmcp": {"FastMCP"}, "mcp_ui_server": {"create_ui_resource"},
+    "email": {"message_from_string", "message_from_bytes", "policy", "utils", "header", "message"},
+    "apple_mail_mcp.fork_guard": {"GuardedMCP"},
+    "os": {"PathLike", "environ", "path"}, "subprocess": {"PIPE", "TimeoutExpired", "CompletedProcess"}, "sys": {"stderr"},
+}
+# Names that run hidden code, start a program, or reach a module that was not imported.
+NEVER_NAME = {
+    "eval", "exec", "compile", "globals", "locals", "vars", "breakpoint", "getattr", "setattr", "delattr",
+}
+NEVER_ATTRIBUTE = re.compile(
+    r"system|popen|fork|forkpty|(exec|spawn|posix_spawn)[lvpe]*|_fork_exec|modules|meta_path|path_hooks|addaudithook|"
+    r"get_type_hints|ForwardRef|_real_popen|_GuardedPopen|_getframe|[fgt]b?_(globals|frame|builtins|locals)|"
+    r"_?(socket|ssl|http|urllib|asyncio|ctypes|importlib|builtins|pickle|marshal|posix|posixsubprocess)|"
+    r"__(?!(doc|file|main|name|version|all)__).*")
+NEVER_TEXT = re.compile(r"__(import|builtins|subclasses|globals|loader)__|\b(eval|exec)\(")
 PLUGIN_JSON_KEYS = {
     "name", "description", "version", "author", "homepage", "repository", "license", "keywords", "mcpServers",
 }
@@ -57,7 +84,11 @@ def tools_at(ref):
     for path in git("ls-tree", "-r", "--name-only", ref, "plugin/").split():
         if not path.endswith(".py"):
             continue
-        for node in ast.walk(ast.parse(git("show", f"{ref}:{path}"))):
+        try:
+            nodes = list(ast.walk(ast.parse(git("show", f"{ref}:{path}"))))
+        except SyntaxError as exc:
+            raise SystemExit(f"LOOK:\n  - {path} is not readable Python, or is a link: {exc}")
+        for node in nodes:
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             for deco in node.decorator_list:
@@ -114,8 +145,8 @@ def use_our_launcher():
 def stays_ours(path):
     if path == MARKETPLACE:  # it carries upstream's version number; only_starts_our_code() reads the rest
         return False
-    if path.startswith("plugin/") and not path.startswith(PLUGIN_TAKEN):
-        return True
+    if path.startswith("plugin/"):
+        return not (path.startswith(PLUGIN_TAKEN) or (path.startswith(PLUGIN_CODE) and path.endswith(".py")))
     loose_code = "/" not in path and path.endswith(".py")
     return loose_code or path.startswith(OURS) or path.endswith(OURS[3:])
 
@@ -143,6 +174,70 @@ def only_starts_our_code():
     return (data.keys() <= PLUGIN_JSON_KEYS and servers.keys() == {"apple-mail"}
             and servers["apple-mail"].keys() <= {"command", "args"}
             and servers["apple-mail"]["command"] == LAUNCHER)
+
+
+def ways_out(source, where):
+    """What in this Python code could reach the network, or hide code that does."""
+    found, modules = [], set()
+
+    def never(name):
+        return name in NEVER_NAME or NEVER_ATTRIBUTE.fullmatch(name)
+
+    nodes = list(ast.walk(ast.parse(source)))
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                ours = (a.name + ".").startswith("apple_mail_mcp.") and not a.name.endswith("fork_guard")
+                # "import urllib.parse" also hands over urllib.request, so that form is refused.
+                half = "." in a.name and not a.asname and a.name.split(".")[0] in ("urllib", "mcp")
+                if half or not (ours or a.name in MAY_IMPORT) or (a.name == "subprocess" and a.asname):
+                    found.append(f"imports {a.name}")
+                modules.add(a.asname or a.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            module, names = node.module or "", {a.name for a in node.names}
+            if module.split(".")[-1] == "fork_guard" or "fork_guard" in names:
+                module = "apple_mail_mcp.fork_guard"
+            ours = node.level or (module + ".").startswith("apple_mail_mcp.")
+            if module in MAY_IMPORT_ONLY:
+                bad = names - MAY_IMPORT_ONLY[module]
+            else:
+                bad = {n for n in names if never(n) or n == "*"} if ours or module in MAY_IMPORT else names
+            if bad:
+                found.append(f"imports {', '.join(sorted(bad))} from {module or 'here'}")
+    for node in nodes:
+        if isinstance(node, ast.Attribute):
+            private = isinstance(node.value, ast.Name) and node.value.id in modules and node.attr.startswith("_")
+            if NEVER_ATTRIBUTE.fullmatch(node.attr) or (private and node.attr not in ("_exit", "__version__")):
+                found.append(f"uses .{node.attr}")
+        elif isinstance(node, ast.Call) and ast.unparse(node).startswith(("subprocess.", "_popen_factory(")) and (
+                ast.unparse(node) != "subprocess.Popen(*args, **kwargs)"):  # _popen_factory itself
+            program = node.args[0].elts[:1] if node.args and isinstance(node.args[0], ast.List) else []
+            if [getattr(p, "value", None) for p in program] not in (["osascript"], ["open"]):
+                found.append("starts another program")
+        elif isinstance(node, ast.Name) and node.id != "__name__" and node.id in NEVER_NAME:
+            found.append(f"uses {node.id}")
+        elif isinstance(node, ast.Name) and node.id.startswith("__") and never(node.id):
+            found.append(f"uses {node.id}")
+        elif isinstance(node, ast.MatchClass):
+            found += [f"uses .{name}" for name in node.kwd_attrs if never(name)]
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and NEVER_TEXT.search(node.value):
+            found.append("has code inside text")
+    return [f"{where} {what}" for what in dict.fromkeys(found)]
+
+
+def upstream_code_ways_out():
+    """ways_out() of every Python file the server is made of, except the guard itself."""
+    found = []
+    for line in git("ls-tree", "-r", "HEAD", "plugin/").splitlines():
+        kind, path = line.split("\t")[0].split()[0], line.split("\t")[1]
+        if path == GUARD or not path.startswith(PLUGIN_CODE):
+            continue
+        if kind not in ("100644", "100755"):
+            found.append(f"{path} is a link")
+        elif path.endswith(".py"):
+            source = subprocess.run(["git", "cat-file", "blob", f"HEAD:{path}"], cwd=ROOT, capture_output=True, check=True)
+            found += ways_out(source.stdout, path)
+    return found
 
 
 def merge(branch):
@@ -204,7 +299,7 @@ def span():
 
 def check(run_tests):
     """Print what is new, and return why this branch should not be merged, if it shouldn't."""
-    look = []
+    look = [f"could reach the network or hide code: {what}" for what in upstream_code_ways_out()]
     old, new = span()
     if old != new:
         news, renamed, came, gone = compare_tools(tools_at(old), tools_at(new))

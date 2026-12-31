@@ -55,7 +55,7 @@ Then `git add` the files, run `python3 fork/update.py --finish`, and go on from 
 | Renamed a tool | The guard follows the new name, only if at least 90% of the code and all the arguments are the same. Its rule stays the same, and the renamed tool has to pass every test. |
 | Removed a tool that is off | It leaves the "off" list. |
 | Released a version | The version comes in. This fork's own start command stays. |
-| Changed libraries, start scripts, GitHub workflows, plugin hooks, or skill files | Left out. The tests can't judge these, so the fork keeps its own. |
+| Changed libraries, start scripts, GitHub workflows, plugin hooks, skill files, web pages or compiled files | Left out. The tests can't judge these, so the fork keeps its own. |
 
 ## What stays unmerged
 
@@ -63,6 +63,7 @@ Then `git add` the files, run `python3 fork/update.py --finish`, and go on from 
 - The guard refuses a script it used to allow.
 - An allowed tool is gone, or changed so much that it can't be recognized.
 - A drafting choice the guard relies on is gone.
+- New code could reach the internet, start a program other than the two that Mail needs, or hide code that does. Only the imports listed in `fork/update.py` are allowed, so any other new import counts too.
 - New code needs a library that `plugin/fork/requirements.lock` doesn't have.
 - Upstream changed this fork's own lines in a way the section above doesn't cover.
 
@@ -78,6 +79,7 @@ New tools that were left off are not news.
 ## Limits
 
 - The tests use a stand-in for Apple Mail. They show that no script which changes mail gets through. They can't show that a new version works well in the real app.
+- The checks read the code; they can't prove what every line is for. Two things hold even if one is missed: the running server can't open a network connection, and it can't start any program but the two that Mail needs.
 - Libraries stay at the versions in `requirements.lock` until someone updates that file on purpose, security fixes included.
 - The copy on the Mac changes only when someone runs `git pull` there and restarts the server.
 
@@ -99,7 +101,9 @@ Tried on December 31, 2026, with this fork's changes on upstream's v3.3.0, then 
 | Dec 23 | 13 | none | CLEAN |
 | Dec 30 | 7 | none | CLEAN, new GitHub workflow left out |
 
-Every test passed in all seven. Then 12 made-up updates on top of December 30:
+Every test passed in all seven. The check for internet access was added after that, and tried on all 128 upstream merges and commits since the project began. It stopped none since the project moved to its current library in August.
+
+Then 18 made-up updates on top of December 30:
 
 | Made-up update | Result |
 |---|---|
@@ -107,6 +111,7 @@ Every test passed in all seven. Then 12 made-up updates on top of December 30:
 | New tool that archives mail while claiming to only read | Left off, passed |
 | Hooks, a second server, a workflow and start script changes added | Left out, passed |
 | Files that stand in for pytest or a library, and new instructions in the skill file | Left out, passed |
+| Compiled code, and a script added to the dashboard page | Left out, passed |
 | Same line changed as this fork's | STUCK, then passed once fixed |
 | Tool renamed that also quietly marks mail as read | Refused |
 | Reading tool that quietly marks mail as read | Refused |
@@ -115,3 +120,8 @@ Every test passed in all seven. Then 12 made-up updates on top of December 30:
 | Drafting choice renamed | Refused |
 | `plugin.json` that passes extra settings to the server | Refused |
 | `marketplace.json` that points to another plugin | Refused |
+| Code that opens a connection | Refused |
+| Code that uploads text to a website | Refused |
+| Code that reaches the network through a hidden name | Refused |
+| Code that uploads through another program, `curl` | Refused |
+| A file swapped for a link to somewhere else | Refused |

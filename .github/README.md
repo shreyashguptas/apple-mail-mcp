@@ -17,6 +17,8 @@ There is no setting that turns the rest back on.
 2. **Choices.** The drafting tools have no "send" or "delete" choice.
 3. **Scripts.** Every script is read just before macOS runs it, and refused if it would change mail.
 
+While it runs, the server also can't open an internet connection, so what it reads goes only to Claude.
+
 Upstream's code is unchanged except for one line in `server.py` and one in `plugin.json`, so updates merge easily. They come in every weekend, and merge by themselves only when every check passes: [`fork/WEEKLY.md`](../fork/WEEKLY.md).
 
 ## Start it from this folder
