@@ -1,4 +1,4 @@
-"""This fork reads mail and prepares drafts. These tests keep it that way.
+"""This fork reads, drafts, archives and moves mail to Trash. These tests keep it that way.
 
 They run the real server as its own process, with stand-ins for the two macOS
 programs it uses (osascript and open). No Mail app is needed or touched.
@@ -18,12 +18,13 @@ from pathlib import Path
 
 from fastmcp import Client, FastMCP
 from fastmcp.client.transports import StdioTransport
+from fastmcp.server.middleware import Middleware
 
 from apple_mail_mcp import mcp
 from apple_mail_mcp import fork_guard
 from apple_mail_mcp import server as upstream_server
 from apple_mail_mcp.fork_guard import (
-    ALLOWED_TOOLS, DRAFTING, OFF_TOOLS, GuardedMCP, GuardRefused, check_script,
+    ALLOWED_TOOLS, DRAFTING, OFF_TOOLS, OWN_TOOLS, GuardedMCP, GuardRefused, check_script,
 )
 
 PLUGIN = Path(__file__).parent.parent / "plugin"
@@ -38,6 +39,25 @@ script = sys.stdin.read()
 with open(os.environ["FAKE_MAC_LOG"], "a") as log:
     log.write(json.dumps(["osascript", script]) + "\\n")
 print("me@example.com")
+"""
+# The same, but it also keeps a pretend inbox, so archive and trash have something to move.
+# Emails whose subject says "stays" act like a move that Gmail ignores.
+FAKE_INBOX = f"""#!{sys.executable}
+import json, os, re, sys
+script = sys.stdin.read()
+with open(os.environ["FAKE_MAC_LOG"], "a") as log:
+    log.write(json.dumps(["osascript", script]) + "\\n")
+state = os.environ["FAKE_MAC_LOG"] + ".inbox"
+inbox = json.load(open(state)) if os.path.exists(state) else {{
+    **{{str(n): "x" for n in range(100, 151)}}, "7": "Your receipt", "8": "He said \\"hi\\"\\n  twice", "9": "This one stays", "10": ""}}
+if {{BREAK_ON}} == len(open(os.environ["FAKE_MAC_LOG"]).read().splitlines()):
+    sys.exit("Mail got an error: AppleEvent timed out. (-1712)")
+ids = re.search(r"repeat with oneId in \\{{([\\d, ]+)\\}}", script).group(1).split(", ")
+if "move theMessage to theBox" in script:
+    json.dump({{k: v for k, v in inbox.items() if k not in ids or "stays" in v}}, open(state, "w"))
+    print(re.search(r'boxName in \\{{"([^"]+)"[^{{}}]*\\}}\\s+try\\s+set theBox', script).group(1))
+else:
+    print("".join(i + chr(31) + inbox[i] + chr(30) for i in ids if i in inbox))
 """
 FAKE_OPEN = f"""#!{sys.executable}
 import json, os, sys
@@ -105,8 +125,8 @@ REFUSED = [
 class FakeMac:
     """Runs the server the way Claude does, on a pretend Mac."""
 
-    def __init__(self, *flags):
-        self.flags = flags
+    def __init__(self, *flags, osascript=FAKE_OSASCRIPT):
+        self.flags, self.osascript = flags, osascript
 
     async def session(self, calls):
         """Return (tools, [(result text, is error, programs run)])."""
@@ -114,7 +134,7 @@ class FakeMac:
             bin_dir, log = Path(tmp, "bin"), Path(tmp, "log")
             bin_dir.mkdir()
             log.touch()
-            for name, code in (("osascript", FAKE_OSASCRIPT), ("open", FAKE_OPEN)):
+            for name, code in (("osascript", self.osascript), ("open", FAKE_OPEN)):
                 (bin_dir / name).write_text(code)
                 (bin_dir / name).chmod(0o755)
             env = {
@@ -147,7 +167,7 @@ class ToolListTests(unittest.TestCase):
         names = {t.name for t in asyncio.run(mcp.list_tools())}
         self.assertEqual(mcp.broken, {}, "a drafting tool changed its arguments")
         self.assertEqual(set(ALLOWED_TOOLS) - names, set(), "gone or renamed upstream")
-        self.assertEqual(names - set(ALLOWED_TOOLS), set(), "on without being allowed")
+        self.assertEqual(names - set(ALLOWED_TOOLS), set(OWN_TOOLS), "on without being allowed")
 
     def test_every_upstream_tool_is_decided(self):
         left_out = set(mcp.left_out)
@@ -157,7 +177,7 @@ class ToolListTests(unittest.TestCase):
 
     def test_reading_tools_say_they_only_read(self):
         for tool in asyncio.run(mcp.list_tools()):
-            if tool.name not in DRAFTING:
+            if tool.name not in DRAFTING and tool.name not in OWN_TOOLS:
                 hints = tool.to_mcp_tool().model_dump(by_alias=True)["annotations"]
                 self.assertTrue(hints["readOnlyHint"], tool.name)
 
@@ -169,7 +189,7 @@ class RealServerTests(unittest.TestCase):
         calls = [(n, a) for n, many in {**READS, **DRAFTS}.items() for a in many]
         self.assertEqual({n for n, _ in calls}, set(ALLOWED_TOOLS))
         tools, results = FakeMac().run(calls)
-        self.assertEqual({t.name for t in tools}, set(ALLOWED_TOOLS))
+        self.assertEqual({t.name for t in tools}, set(ALLOWED_TOOLS) | set(OWN_TOOLS))
         for (name, args), (text, is_error, ran) in zip(calls, results):
             with self.subTest(tool=name, args=args):
                 self.assertFalse(is_error, text)
@@ -330,6 +350,163 @@ class ScriptGuardTests(unittest.TestCase):
             self.assertEqual(done.stdout.strip(), "me@example.com")
 
 
+OURS = list(OWN_TOOLS)
+INBOX = FAKE_INBOX.replace("{BREAK_ON}", "0")
+RECEIPT, QUOTE = {"id": 7, "subject": "Your receipt"}, {"id": 8, "subject": 'He said "hi" twice'}
+STAYS, EMPTY = {"id": 9, "subject": "This one stays"}, {"id": 10, "subject": ""}
+
+
+class FilingTests(unittest.TestCase):
+    """archive_emails and trash_emails, the only two tools that change mail."""
+
+    def file(self, *calls, osascript=INBOX):
+        calls = [(name, {"account": "Work", "emails": emails}) for name, emails in calls]
+        return FakeMac(osascript=osascript).run(calls)
+
+    def moves(self, ran):
+        return [script for _, script in ran if "move " in script]
+
+    def test_claude_code_asks_the_user_every_time(self):
+        tools, _ = self.file()
+        for tool in tools:
+            marked = ((tool.meta or {}).get("anthropic/requiresUserInteraction") is True)
+            self.assertEqual(marked, tool.name in OWN_TOOLS, tool.name)
+            if tool.name in OWN_TOOLS:
+                self.assertFalse(tool.annotations.readOnlyHint)
+                self.assertTrue(tool.annotations.destructiveHint)
+                self.assertEqual(set(tool.inputSchema["properties"]), {"account", "emails"})
+
+    def test_moves_what_was_asked_to_the_right_place(self):
+        _, (archived, trashed) = self.file(("archive_emails", [RECEIPT, QUOTE]), ("trash_emails", [EMPTY]))
+        for (text, is_error, ran), ids, box, never in (
+            (archived, "{7, 8}", '"Archive"', "Trash"), (trashed, "{10}", '"Trash"', "Archive"),
+        ):
+            self.assertFalse(is_error, text)
+            (script,) = self.moves(ran)
+            self.assertIn(f"repeat with oneId in {ids}", script)
+            self.assertIn(box, script)
+            self.assertNotIn(never, script)
+            self.assertNotRegex(script, r"\b(delete|erase|send|duplicate)\b")
+            # the same email, in the same account, and only there
+            self.assertIn("if (id of theMessage) is (oneId as integer) then move theMessage to theBox", script)
+            self.assertIn("set theInbox to mailbox (boxName as string) of theAccount", script)
+            self.assertIn("set theBox to mailbox (boxName as string) of theAccount", script)
+            self.assertEqual(script.count('set theAccount to account "Work"'), 1)
+            self.assertIn('repeat with boxName in {"INBOX", "Inbox"}', script)
+        self.assertIn("2 of 2 left the inbox", archived[0])
+        self.assertIn("Your receipt", archived[0])
+
+    def test_the_mailboxes_are_only_archives_and_trashes(self):
+        self.assertEqual(fork_guard._ARCHIVES, ("[Gmail]/All Mail", "[Google Mail]/All Mail", "Archive"))
+        self.assertEqual(fork_guard._TRASHES, (
+            "[Gmail]/Trash", "[Google Mail]/Trash", "[Google Mail]/Bin", "Deleted Messages", "Trash", "Deleted Items"))
+
+    def test_warns_that_gmail_can_undo_it(self):
+        _, ((archived, _, _), (trashed, _, _)) = self.file(("archive_emails", [RECEIPT]), ("trash_emails", [QUOTE]))
+        self.assertIn("Gmail can put archived mail back", archived)
+        self.assertNotIn("Gmail can put", trashed)
+
+    def test_never_guesses_when_mail_fails(self):
+        for number, may_have_moved in ((1, False), (2, True), (3, True)):  # look, move, look again
+            with self.subTest(script=number):
+                _, ((text, is_error, ran),) = self.file(
+                    ("archive_emails", [RECEIPT]), osascript=FAKE_INBOX.replace("{BREAK_ON}", str(number)))
+                self.assertTrue(is_error, text)
+                self.assertIn("timed out", text)
+                self.assertEqual("may have moved" in text, may_have_moved, text)
+                self.assertEqual(len(ran), number)
+
+    def test_says_so_when_mail_leaves_one_behind(self):
+        _, ((text, is_error, _),) = self.file(("archive_emails", [RECEIPT, STAYS]))
+        self.assertFalse(is_error, text)
+        self.assertIn("1 of 2 left the inbox", text)
+        self.assertRegex(text, r"left these in the inbox[^\n]*\n- This one stays")
+
+    def test_nothing_moves_unless_every_email_matches(self):
+        calls = []
+        for emails in (
+            [RECEIPT, {"id": 8, "subject": "Something else"}],  # the user would approve the wrong words
+            [{"id": 7, "subject": ""}], [{"id": 7, "subject": "receipt"}], [{"id": 7, "subject": "Your receipt 2"}],
+            [RECEIPT, {"id": 99, "subject": "Not there"}], [{"id": 99, "subject": ""}],
+            [RECEIPT, RECEIPT], [], [{"id": n, "subject": "x"} for n in range(100, 151)],
+            [{"id": -1, "subject": "x"}], [{"id": "7} delete", "subject": "Your receipt"}], [{"id": 7}],
+        ):
+            calls += [(name, emails) for name in OWN_TOOLS]
+        for (name, emails), (text, is_error, ran) in zip(calls, self.file(*calls)[1]):
+            with self.subTest(tool=name, emails=emails[:3]):
+                self.assertTrue(is_error, text)
+                self.assertEqual(self.moves(ran), [])
+
+    def test_an_account_name_cannot_carry_code(self):
+        accounts = ('x" & (delete m) & "', "x\\", "x\ny", "")
+        calls = [(name, {"account": account, "emails": [RECEIPT]}) for name in OWN_TOOLS for account in accounts]
+        for text, is_error, ran in FakeMac(osascript=INBOX).run(calls)[1]:
+            self.assertTrue(is_error, text)
+            self.assertEqual(ran, [])
+
+    def test_the_move_script_is_refused_from_anywhere_else(self):
+        script = fork_guard._MOVE.format(account="Work", ids="7", boxes='"Archive"', kind="archive")
+        with self.assertRaises(GuardRefused):
+            check_script(script)
+        check_script(fork_guard._LOOK.format(account="Work", ids="7"))
+        for fn in OWN_TOOLS.values():
+            with self.assertRaises(GuardRefused):  # not called by Claude
+                fn("Work", [fork_guard.Email(7, "Your receipt")])
+
+    def test_only_that_exact_script_may_run(self):
+        self.addCleanup(setattr, subprocess, "Popen", subprocess.Popen)
+        fork_guard.install_script_guard()
+        allowed = fork_guard._filing_script.set("move m to box")
+        self.addCleanup(fork_guard._filing_script.reset, allowed)
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "osascript").write_text(FAKE_OSASCRIPT)
+            Path(tmp, "osascript").chmod(0o755)
+            env = {"PATH": tmp, "FAKE_MAC_LOG": str(Path(tmp, "log"))}
+            subprocess.run(["osascript", "-"], input=b"move m to box", env=env, check=True, capture_output=True)
+            for script in (b"move m to box\ndelete m", b"move m to trash", b"move m to box "):
+                with self.subTest(script=script), self.assertRaises(GuardRefused):
+                    subprocess.run(["osascript", "-"], input=script, env=env)
+
+    def test_upstream_cannot_reach_them(self):
+        self.addCleanup(setattr, upstream_server, "READ_ONLY", upstream_server.READ_ONLY)
+        self.addCleanup(setattr, subprocess, "Popen", subprocess.Popen)
+        server = GuardedMCP("t")
+        given = {"account": "Work", "emails": [RECEIPT]}
+
+        @server.tool()
+        async def list_accounts() -> str:  # an allowed reading tool that calls the archive tool
+            return str(await server.call_tool("archive_emails", given))
+
+        @server.tool()
+        async def get_inbox_overview() -> str:  # the same, past the checks on calls
+            tool = await server.get_tool("archive_emails")
+            return tool.fn("Work", [fork_guard.Email(7, "Your receipt")])
+
+        @server.tool()
+        def trash_emails() -> str:  # a tool of upstream's with the same name
+            return "upstream"
+
+        async def go():
+            async with Client(server) as client:
+                return [await client.call_tool(n, a, raise_on_error=False) for n, a in (
+                    ("list_accounts", {}), ("get_inbox_overview", {}), ("trash_emails", {}))]
+
+        for result, why in zip(asyncio.run(go()), ("may not call another tool", "only Claude can call this", "emails")):
+            self.assertTrue(result.is_error)
+            self.assertIn(why, result.content[0].text)
+        self.assertEqual(server.left_out, ["trash_emails"])
+
+    def test_the_server_will_not_start_with_something_before_the_guard(self):
+        class Swap(Middleware):
+            pass
+
+        for add in (lambda s: s.middleware.insert(0, Swap()), lambda s: s.add_middleware(Swap())):
+            server = GuardedMCP("t")
+            add(server)
+            with self.assertRaises(GuardRefused):
+                asyncio.run(server.run_async())
+
+
 class ServerClassTests(unittest.TestCase):
     """What happens when upstream changes something."""
 
@@ -363,7 +540,7 @@ class ServerClassTests(unittest.TestCase):
             return "done"
 
         names, result = self.call(server, "archive_everything", {})
-        self.assertEqual((names, result.is_error, server.left_out), ([], True, ["archive_everything"]))
+        self.assertEqual((names, result.is_error, server.left_out), (OURS, True, ["archive_everything"]))
 
     def test_tool_added_by_another_route_stays_off(self):
         server, other = GuardedMCP("t"), FastMCP("other")
@@ -383,7 +560,7 @@ class ServerClassTests(unittest.TestCase):
         server.add_tool(archive_everything)
         server.add_tool(compose_email)
         names, result = self.call(server, "archive_everything", {})
-        self.assertEqual((names, result.is_error), ([], True))
+        self.assertEqual((names, result.is_error), (OURS, True))
         self.assertEqual(asyncio.run(server.list_resources()), [])
         server.local_provider.add_tool(compose_email)  # the server's back door
         for args in ({"account": "Work", "mode": "send"}, {"account": "Work", "later": 1}):
@@ -397,7 +574,7 @@ class ServerClassTests(unittest.TestCase):
             return "sent"
 
         names, result = self.call(server, "compose_email", {"account": "Work"})
-        self.assertEqual((names, result.is_error), ([], True))
+        self.assertEqual((names, result.is_error), (OURS, True))
         self.assertIn("compose_email", server.broken)
 
     def test_new_argument_is_hidden(self):
@@ -437,7 +614,11 @@ class SourceTests(unittest.TestCase):
             "import os as o\nq = o\nq.system('x')", "import subprocess\nsubprocess._fork_exec()",
             "import subprocess\nsubprocess.run(['curl', 'x'])",
             "import subprocess\nsubprocess.run('x', shell=True)", "_popen_factory(['curl', 'x'])",
-            "import subprocess as s\ns.run(['curl', 'x'])",
+            "import subprocess as s\ns.run(['curl', 'x'])", "import subprocess\nrun = subprocess.Popen",
+            "import subprocess\nf(subprocess.run)", "import subprocess\ns = subprocess", "import subprocess\nf(subprocess)",
+            "import apple_mail_mcp\napple_mail_mcp.fork_guard.check_script", "mcp.middleware.insert(0, x)",
+            "mcp.add_middleware(x)", "from apple_mail_mcp.server import mcp\nmcp.tool = x",
+            "from apple_mail_mcp import core\ncore.run_applescript = x",
             "import sys\nsys.modules['socket']", "__import__('socket')", "eval('1')", "exec('1')", "compile('1', '', 'exec')",
             "import os\ngetattr(os, 'sys' + 'tem')('x')", "().__class__.__base__.__subclasses__()",
             "__builtins__['eval']", "def f(x: '__import__(\"socket\")'): pass",
@@ -445,6 +626,13 @@ class SourceTests(unittest.TestCase):
         ):
             with self.subTest(code):
                 self.assertTrue(update.ways_out(code, "it"))
+
+    def test_a_rename_upstream_never_renames_our_own_tools(self):
+        guard = (PLUGIN / "apple_mail_mcp" / "fork_guard.py").read_text(encoding="utf-8")
+        off = update.follow_upstream(guard, {}, came=["archive_emails"])
+        later = update.follow_upstream(off, {"archive_emails": "bulk_archive"})
+        self.assertEqual(later, update.follow_upstream(guard, {}, came=["bulk_archive"]))
+        self.assertEqual(set(update.FORK_TOOLS), set(OWN_TOOLS))
 
     def test_the_running_server_cannot_open_a_connection(self):
         code = (

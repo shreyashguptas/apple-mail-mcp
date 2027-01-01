@@ -29,6 +29,7 @@ MARKETPLACE = ".claude-plugin/marketplace.json"
 LAUNCHER = "${CLAUDE_PLUGIN_ROOT}/fork/start.sh"
 GUARD = "plugin/apple_mail_mcp/fork_guard.py"
 GUARD_TEST = "tests/test_fork_guard.py"
+FORK_TOOLS = ("archive_emails", "trash_emails")  # this fork's own; upstream may pick the same names
 GUARD_LINE = "from apple_mail_mcp.fork_guard import GuardedMCP as FastMCP"
 
 # Files that GitHub, Claude Code, pytest or an installer would act on by itself.
@@ -56,12 +57,17 @@ MAY_IMPORT_ONLY = {  # from these, only these names
     "apple_mail_mcp.fork_guard": {"GuardedMCP"},
     "os": {"PathLike", "environ", "path"}, "subprocess": {"PIPE", "TimeoutExpired", "CompletedProcess"}, "sys": {"stderr"},
 }
+MAY_MENTION = {  # of subprocess, other than to start a program right there
+    "PIPE", "DEVNULL", "STDOUT", "TimeoutExpired", "CompletedProcess", "CalledProcessError", "SubprocessError",
+}
+MAY_CHANGE = {"server.READ_ONLY", "server.USER_PREFERENCES"}  # upstream's own settings
 # Names that run hidden code, start a program, or reach a module that was not imported.
 NEVER_NAME = {
     "eval", "exec", "compile", "globals", "locals", "vars", "breakpoint", "getattr", "setattr", "delattr",
 }
 NEVER_ATTRIBUTE = re.compile(
     r"system|popen|fork|forkpty|(exec|spawn|posix_spawn)[lvpe]*|_fork_exec|modules|meta_path|path_hooks|addaudithook|"
+    r"middleware|add_middleware|fork_guard|_running_tool|_filing_script|"
     r"get_type_hints|ForwardRef|_real_popen|_GuardedPopen|_getframe|[fgt]b?_(globals|frame|builtins|locals)|"
     r"_?(socket|ssl|http|urllib|asyncio|ctypes|importlib|builtins|pickle|marshal|posix|posixsubprocess)|"
     r"__(?!(doc|file|main|name|version|all)__).*")
@@ -125,7 +131,10 @@ def compare_tools(old, new):
 def follow_upstream(text, renamed, came=(), gone=()):
     """The guard or its test, with upstream's new names. Never turns a tool on."""
     for before, after in renamed.items():
-        text = re.sub(rf"\b{before}\b", after, text)
+        if before in FORK_TOOLS:  # upstream's tool of the same name, which is off
+            text = re.sub(rf'^    "{before}": ', f'    "{after}": ', text, flags=re.M)
+        else:
+            text = re.sub(rf"\b{before}\b", after, text)
     for name in gone:
         text = re.sub(rf'^    "{name}": "[^"\n]*",\n', "", text, flags=re.M)
     added = "".join(f'    "{name}": "new upstream, not looked at yet",\n' for name in came)
@@ -184,6 +193,10 @@ def ways_out(source, where):
         return name in NEVER_NAME or NEVER_ATTRIBUTE.fullmatch(name)
 
     nodes = list(ast.walk(ast.parse(source)))
+    hints = {id(part) for node in nodes for hint in (getattr(node, "annotation", None), getattr(node, "returns", None))
+             if hint for part in ast.walk(hint)}
+    called = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
+    owners = {id(node.value) for node in nodes if isinstance(node, ast.Attribute)}
     for node in nodes:
         if isinstance(node, ast.Import):
             for a in node.names:
@@ -204,8 +217,14 @@ def ways_out(source, where):
                 bad = {n for n in names if never(n) or n == "*"} if ours or module in MAY_IMPORT else names
             if bad:
                 found.append(f"imports {', '.join(sorted(bad))} from {module or 'here'}")
+            modules |= {a.asname or a.name for a in node.names}
     for node in nodes:
         if isinstance(node, ast.Attribute):
+            path = ast.unparse(node)
+            if path.startswith("subprocess.") and id(node) not in called | hints and node.attr not in MAY_MENTION:
+                found.append(f"keeps {path} for later")
+            if not isinstance(node.ctx, ast.Load) and path.split(".")[0] in modules and path not in MAY_CHANGE:
+                found.append(f"changes {path}")
             private = isinstance(node.value, ast.Name) and node.value.id in modules and node.attr.startswith("_")
             if NEVER_ATTRIBUTE.fullmatch(node.attr) or (private and node.attr not in ("_exit", "__version__")):
                 found.append(f"uses .{node.attr}")
@@ -214,6 +233,8 @@ def ways_out(source, where):
             program = node.args[0].elts[:1] if node.args and isinstance(node.args[0], ast.List) else []
             if [getattr(p, "value", None) for p in program] not in (["osascript"], ["open"]):
                 found.append("starts another program")
+        elif isinstance(node, ast.Name) and node.id == "subprocess" and id(node) not in owners:
+            found.append("keeps subprocess for later")
         elif isinstance(node, ast.Name) and node.id != "__name__" and node.id in NEVER_NAME:
             found.append(f"uses {node.id}")
         elif isinstance(node, ast.Name) and node.id.startswith("__") and never(node.id):
